@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "steps": {
+    "render": "done",
+    "line_messaging": "@068kekkh",
+    "line_login": "done",
+    "supabase_project": "pquzlqrympqoqmqniazs",
+    "database": "done",
+    "liff": "2012853941-TYX1Ulj2",
+    "supabase_secrets": "done",
+    "functions": "done",
+    "webhook": {
+      "success": true,
+      "status": 200,
+      "reason": "OK"
+    },
+    "owner_menu": "ready",
+    "liff_config": "done"
+  },
+  "finished_at": "2026-11-29T07:09:25.346Z",
+  "px": "oa56a7c1",
+  "pages_url": "https://wayne120211.github.io/wayne1211/",
+  "project_ref": "pquzlqrympqoqmqniazs",
+  "basic_id": "@068kekkh",
+  "liff_url": "https://liff.line.me/2012853941-TYX1Ulj2"
+}
