@@ -1,0 +1,137 @@
+// Pure runtime helpers for 光球 (testable with Node): which orb answers a conversation,
+// the database cron jobs a set of orbs needs, and the arithmetic of a 「統計」 tally.
+import type { Orb, Piece } from './orb-model.ts';
+import { addMinutes, NIGHT_WAIT_MINUTES, type Daily } from './daily-model.ts';
+
+/** The lit orb of one conversation ('me' or a group id), if any. */
+export const orbFor = (orbs: Orb[], target: string) =>
+  orbs.find((o) => o.on && o.target === target) ?? null;
+/** True when some orb (lit or not) is set to this conversation. */
+export const orbClaims = (orbs: Orb[], target: string) => orbs.some((o) => o.target === target);
+export const pieceOf = (orb: Orb | null, type: Piece['type']) =>
+  orb?.pieces.find((p) => p.type === type && p.params) ?? null;
+
+/** Taipei HH:MM → a daily pg_cron expression in UTC. */
+export function cronAt(hhmm: string) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return `${m} ${(h + 16) % 24} * * *`;
+}
+
+export type CronJob = { name: string; cron: string };
+/**
+ * Jobs for the lit orbs: the nightly organise run (20:55), one per 定時提醒 piece, and
+ * one per 統計 piece with a closing time (the result goes to the owner privately).
+ * 每日關心 (`daily`) adds the morning briefing and the evening questions; with the evening
+ * questions on, the organise run waits for the answers (it runs right after the last one,
+ * and this job is the fallback when the owner does not answer).
+ */
+export function cronJobs(orbs: Orb[], daily: Daily | null = null): CronJob[] {
+  const night = daily?.night.on ? daily.night.time : '';
+  const jobs: CronJob[] = [
+    { name: 'digest', cron: cronAt(night ? addMinutes(night, NIGHT_WAIT_MINUTES) : '20:55') },
+  ];
+  if (daily?.morning.on) jobs.push({ name: 'morning', cron: cronAt(daily.morning.time) });
+  if (night) jobs.push({ name: 'night', cron: cronAt(night) });
+  for (const o of orbs.filter((o) => o.on))
+    for (const p of o.pieces) {
+      if (!p.params) continue;
+      if (p.type === 'push')
+        jobs.push({ name: `push-${o.slot}-${p.id}`, cron: cronAt(String(p.params.time)) });
+      if (p.type === 'stats' && p.params.close)
+        jobs.push({ name: `stats-${o.slot}-${p.id}`, cron: cronAt(String(p.params.close)) });
+      // 學習: the evening quiz and the next-morning review.
+      if (p.type === 'study')
+        jobs.push(
+          { name: `studyq-${o.slot}-${p.id}`, cron: cronAt(String(p.params.time)) },
+          { name: `studyr-${o.slot}-${p.id}`, cron: cronAt(String(p.params.review)) },
+        );
+    }
+  return jobs.slice(0, 30);
+}
+export function parseJob(name: string) {
+  if (name === 'digest') return { kind: 'digest' as const, slot: 0, piece: 0 };
+  // 'remind-…' names come from jobs registered by an older version; they run as 定時提醒.
+  const m = name.match(/^(push|remind|stats|studyq|studyr)-([1-4])-(\d{1,3})$/);
+  if (!m) return null;
+  if (m[1] === 'studyq' || m[1] === 'studyr') return { kind: m[1] as 'studyq' | 'studyr', slot: Number(m[2]), piece: Number(m[3]) };
+  return { kind: (m[1] === 'stats' ? 'stats' : 'push') as 'push' | 'stats', slot: Number(m[2]), piece: Number(m[3]) };
+}
+
+/** Start of today's counting window (Taipei) as an ISO time: `open` today, else midnight. */
+export function windowStart(open: string, now = Date.now()) {
+  const day = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  return new Date(`${day}T${open || '00:00'}:00+08:00`).toISOString();
+}
+
+export type TallyEntry = { who: string; item: string; qty: number; note: string; line: number; values?: number[] };
+type Item = { name: string; price: number };
+
+/**
+ * Apply entries in line order. dedupe 'last': a member's newest line replaces their earlier
+ * ones (qty 0 cancels). 'sum': quantities add up per item (qty 0 clears that item).
+ */
+export function tallyTotals(entries: TallyEntry[], items: Item[], dedupe: 'last' | 'sum', measures = 0) {
+  type Mine = { qty: number; note: string; values: number[] };
+  const zero = () => Array.from({ length: measures }, () => 0);
+  const vals = (e: TallyEntry) => zero().map((_, i) => Number(e.values?.[i]) || 0);
+  const byWho = new Map<string, Map<string, Mine>>();
+  const lastLine = new Map<string, number>();
+  for (const e of [...entries].sort((a, b) => a.line - b.line)) {
+    let mine = byWho.get(e.who) ?? new Map<string, Mine>();
+    if (dedupe === 'last' && lastLine.get(e.who) !== e.line) mine = new Map();
+    lastLine.set(e.who, e.line);
+    const had = mine.get(e.item);
+    if (e.qty === 0) mine.delete(e.item);
+    else if (dedupe === 'sum' && had)
+      mine.set(e.item, { qty: had.qty + e.qty, note: e.note || had.note, values: had.values.map((v, i) => v + vals(e)[i]) });
+    else mine.set(e.item, { qty: e.qty, note: e.note, values: vals(e) });
+    byWho.set(e.who, mine);
+  }
+  const price = new Map(items.map((i) => [i.name, i.price]));
+  const perItem = new Map<string, number>();
+  const people: { who: string; lines: string[]; amount: number; values: number[] }[] = [];
+  let total = 0;
+  const sums = zero();
+  for (const [who, mine] of byWho) {
+    if (!mine.size) continue;
+    let amount = 0;
+    const lines: string[] = [];
+    const own = zero();
+    for (const [item, v] of mine) {
+      perItem.set(item, (perItem.get(item) ?? 0) + v.qty);
+      amount += (price.get(item) ?? 0) * v.qty;
+      v.values.forEach((x, i) => ((own[i] += x), (sums[i] += x)));
+      lines.push(`${item}×${v.qty}${v.note ? `（${v.note}）` : ''}`);
+    }
+    total += amount;
+    people.push({ who, lines, amount, values: own.map((x) => Math.round(x)) });
+  }
+  return { perItem: [...perItem.entries()], people, total, count: people.length, sums: sums.map((x) => Math.round(x)) };
+}
+
+/** Card text for a tally. `nameOf` turns a speaker label back into a display name. */
+export function tallyText(
+  t: ReturnType<typeof tallyTotals>,
+  subject: string,
+  showNames: boolean,
+  nameOf: (label: string) => string,
+  unclear: { who: string; text: string }[] = [],
+  measures: { name: string; unit: string }[] = [],
+) {
+  if (!t.count) return `目前還沒有人登記${subject}。`;
+  const out = [`共 ${t.count} 人`, ...t.perItem.map(([item, qty]) => `・${item}：${qty}`)];
+  if (t.total) out.push(`合計 ${t.total} 元`);
+  const est = (values: number[]) => measures.map((m, i) => `${m.name} ${values[i] ?? 0}${m.unit}`).join('、');
+  if (measures.length) out.push(`估算合計：${est(t.sums)}`);
+  if (showNames) {
+    out.push('', '明細');
+    for (const p of t.people)
+      out.push(`${nameOf(p.who)}：${p.lines.join('、')}${p.amount ? ` ${p.amount} 元` : ''}${measures.length ? `（${est(p.values)}）` : ''}`);
+  }
+  if (unclear.length) {
+    out.push('', '看不懂的訊息（請本人再說一次）');
+    for (const u of unclear.slice(0, 5)) out.push(`${nameOf(u.who)}：${u.text}`);
+  }
+  if (measures.length) out.push('', '※ 估算值只憑文字推估，僅供參考。');
+  return out.join('\n').slice(0, 1900);
+}
